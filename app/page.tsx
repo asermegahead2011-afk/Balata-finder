@@ -1,18 +1,20 @@
-import React, { useMemo, useState } from 'react';
+'use client';
+
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 type Lang = 'ar' | 'en';
 type Tab = 'search' | 'holding' | 'market' | 'login';
 type SearchMode = 'image' | 'code' | 'text';
 type Category = 'porcelain' | 'stone' | 'ceramic';
 
-export interface MatchBreakdown {
-  visualScore: number; // 0..100
-  ocrScore: number;    // 0..100
-  codeScore: number;   // 0..100
-  specScore: number;   // 0..100
+interface MatchBreakdown {
+  visualScore: number;
+  ocrScore: number;
+  codeScore: number;
+  specScore: number;
 }
 
-export interface TileItem {
+interface TileItem {
   id: string;
   category: Category;
   company: string;
@@ -24,18 +26,39 @@ export interface TileItem {
   status: 'holding' | 'listed' | 'sold';
   sellerAlias: string;
   ocrDetected: string;
+  imagePreview?: string;
   breakdown: MatchBreakdown;
 }
 
 const MATCH_THRESHOLD = 95;
+const STORAGE_KEY = 'balata_finder_items_v2';
+const AUTH_KEY = 'balata_finder_user_v2';
 
-export function computeMatchScore(b: MatchBreakdown): number {
+function computeMatchScore(b: MatchBreakdown): number {
   const weighted =
     b.visualScore * 0.4 +
     b.ocrScore * 0.25 +
     b.codeScore * 0.25 +
     b.specScore * 0.1;
   return Number(weighted.toFixed(2));
+}
+
+function similarityScore(a: string, b: string): number {
+  const x = a.trim().toLowerCase();
+  const y = b.trim().toLowerCase();
+  if (!x || !y) return 0;
+  if (x === y) return 100;
+  if (y.includes(x) || x.includes(y)) return 97.5;
+
+  const tokensA = new Set(x.split(/[^a-z0-9\u0600-\u06ff]+/).filter(Boolean));
+  const tokensB = new Set(y.split(/[^a-z0-9\u0600-\u06ff]+/).filter(Boolean));
+  if (tokensA.size === 0 || tokensB.size === 0) return 0;
+
+  let overlap = 0;
+  tokensA.forEach((tok) => {
+    if (tokensB.has(tok)) overlap += 1;
+  });
+  return Number(((overlap / Math.max(tokensA.size, tokensB.size)) * 100).toFixed(1));
 }
 
 const INITIAL_TILES: TileItem[] = [
@@ -50,7 +73,7 @@ const INITIAL_TILES: TileItem[] = [
     boxes: 2,
     status: 'listed',
     sellerAlias: 'Verified Seller #402',
-    ocrDetected: 'GEMMA 60x120 PORCELAIN',
+    ocrDetected: 'GEMMA 60x120 PORCELAIN SL-8841',
     breakdown: { visualScore: 99, ocrScore: 98, codeScore: 98, specScore: 98 },
   },
   {
@@ -64,7 +87,7 @@ const INITIAL_TILES: TileItem[] = [
     boxes: 5,
     status: 'holding',
     sellerAlias: 'Holding Vault #19',
-    ocrDetected: 'ROYAL STONE LOT 14',
+    ocrDetected: 'ROYAL STONE LOT 14 RS-4590-BACK',
     breakdown: { visualScore: 96, ocrScore: 96, codeScore: 96, specScore: 97 },
   },
   {
@@ -79,7 +102,7 @@ const INITIAL_TILES: TileItem[] = [
     status: 'listed',
     sellerAlias: 'Verified Seller #118',
     ocrDetected: 'CLEOPATRA 30x60',
-    breakdown: { visualScore: 90, ocrScore: 92, codeScore: 91, specScore: 94 }, // أقل من 95% ولن تظهر
+    breakdown: { visualScore: 90, ocrScore: 92, codeScore: 91, specScore: 94 },
   },
 ];
 
@@ -94,14 +117,17 @@ const COPY = {
     byImage: 'بالصورة + OCR',
     byCode: 'بالكود (معرض/مصنع)',
     byText: 'بالنص والمواصفات',
-    thresholdNote: 'يتم إخفاء أي نتيجة أقل من 95% تلقائيًا.',
+    thresholdNote: 'أي نتيجة أقل من 95% يتم إخفاؤها تلقائيًا.',
     noResults: 'لا توجد نتائج بتطابق ≥ 95% لهذه المدخلات.',
     addHolding: 'إضافة كراتين للـ Holding',
     moveToMarket: 'طرح للبيع في الفائض',
     backToHolding: 'إرجاع لـ Holding',
     requestItem: 'طلب شراء (بدون كشف البائع)',
     signedIn: 'تم تسجيل الدخول كـ Partner / Merchant',
-    uploadLabel: 'رفع صورة الكرتونة أو البلاطة (اختياري لـ OCR)',
+    uploadLabel: 'رفع صورة الكرتونة أو البلاطة (OCR)',
+    resetDemo: 'إعادة ضبط البيانات',
+    logout: 'خروج',
+    ocrBusy: 'جاري قراءة النص من الصورة...',
   },
   en: {
     brand: 'Balata Finder',
@@ -120,11 +146,14 @@ const COPY = {
     backToHolding: 'Move to Holding',
     requestItem: 'Request Item (Seller Masked)',
     signedIn: 'Signed in as Partner / Merchant',
-    uploadLabel: 'Upload box or tile image (optional OCR)',
+    uploadLabel: 'Upload box or tile image (OCR)',
+    resetDemo: 'Reset Demo Data',
+    logout: 'Logout',
+    ocrBusy: 'Reading text from image...',
   },
 };
 
-export default function BalataFinderApp() {
+export default function HomePage() {
   const [lang, setLang] = useState<Lang>('ar');
   const [tab, setTab] = useState<Tab>('search');
   const [mode, setMode] = useState<SearchMode>('image');
@@ -132,12 +161,15 @@ export default function BalataFinderApp() {
   const [sourceFilter, setSourceFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [uploadedPreview, setUploadedPreview] = useState<string | null>(null);
+  const [ocrLoading, setOcrLoading] = useState(false);
+
   const [items, setItems] = useState<TileItem[]>(INITIAL_TILES);
+  const [hydrated, setHydrated] = useState(false);
   const [authedUser, setAuthedUser] = useState<string | null>(null);
   const [email, setEmail] = useState('');
   const [toast, setToast] = useState<string | null>(null);
 
-  // نموذج إضافة Holding جديد
   const [newCompany, setNewCompany] = useState('');
   const [newStoreSource, setNewStoreSource] = useState('السلاب');
   const [newStoreCode, setNewStoreCode] = useState('');
@@ -145,22 +177,92 @@ export default function BalataFinderApp() {
   const [newDims, setNewDims] = useState('60x120');
   const [newBoxes, setNewBoxes] = useState(2);
   const [newCat, setNewCat] = useState<Category>('porcelain');
+  const [newPreview, setNewPreview] = useState<string | undefined>(undefined);
 
+  const toastTimerRef = useRef<number | null>(null);
   const t = COPY[lang];
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3500);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3500);
   };
 
-  const scoredItems = useMemo(
-    () =>
-      items.map((item) => ({
-        ...item,
-        matchScore: computeMatchScore(item.breakdown),
-      })),
-    [items]
-  );
+  useEffect(() => {
+    try {
+      const savedItems = window.localStorage.getItem(STORAGE_KEY);
+      if (savedItems) {
+        const parsed = JSON.parse(savedItems) as TileItem[];
+        if (Array.isArray(parsed) && parsed.length > 0) setItems(parsed);
+      }
+      const savedUser = window.localStorage.getItem(AUTH_KEY);
+      if (savedUser) setAuthedUser(savedUser);
+    } catch {
+      // تجاهل أخطاء التخزين المحلي
+    } finally {
+      setHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+    } catch {
+      // تجاهل أخطاء التخزين المحلي
+    }
+  }, [items, hydrated]);
+
+  const scoredItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const src = sourceFilter.trim().toLowerCase();
+
+    return items.map((item) => {
+      const baseScore = computeMatchScore(item.breakdown);
+      if (!q && !src && categoryFilter === 'all') {
+        return { ...item, matchScore: baseScore };
+      }
+
+      const codeSim = Math.max(
+        similarityScore(q, item.storeCode),
+        similarityScore(q, item.factoryCode)
+      );
+      const ocrSim = Math.max(
+        similarityScore(q, item.ocrDetected),
+        similarityScore(q, item.company)
+      );
+      const specSim = Math.max(
+        similarityScore(q, item.dimensions),
+        similarityScore(q, item.category)
+      );
+      const sourceSim = src ? similarityScore(src, item.storeSource) : 100;
+
+      const dynamicScore =
+        mode === 'code'
+          ? computeMatchScore({
+              visualScore: item.breakdown.visualScore,
+              ocrScore: ocrSim || item.breakdown.ocrScore,
+              codeScore: codeSim,
+              specScore: sourceSim,
+            })
+          : mode === 'image'
+          ? computeMatchScore({
+              visualScore: uploadedPreview ? Math.max(95, ocrSim) : item.breakdown.visualScore,
+              ocrScore: ocrSim || item.breakdown.ocrScore,
+              codeScore: codeSim || item.breakdown.codeScore,
+              specScore: sourceSim,
+            })
+          : computeMatchScore({
+              visualScore: item.breakdown.visualScore,
+              ocrScore: ocrSim,
+              codeScore: codeSim || item.breakdown.codeScore,
+              specScore: Math.max(specSim, sourceSim),
+            });
+
+      const finalScore = q ? Math.max(baseScore * 0.5 + dynamicScore * 0.5, dynamicScore) : baseScore;
+      return { ...item, matchScore: Number(Math.min(100, finalScore).toFixed(2)) };
+    });
+  }, [items, query, sourceFilter, categoryFilter, mode, uploadedPreview]);
 
   const filteredMatches = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -182,7 +284,9 @@ export default function BalataFinderApp() {
         if (mode === 'image') {
           return (
             item.ocrDetected.toLowerCase().includes(q) ||
-            item.company.toLowerCase().includes(q)
+            item.company.toLowerCase().includes(q) ||
+            item.storeCode.toLowerCase().includes(q) ||
+            item.factoryCode.toLowerCase().includes(q)
           );
         }
         return (
@@ -194,14 +298,46 @@ export default function BalataFinderApp() {
       .sort((a, b) => b.matchScore - a.matchScore);
   }, [scoredItems, query, sourceFilter, categoryFilter, mode]);
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const runBrowserOcr = async (file: File): Promise<string> => {
+    try {
+      const mod = await import('tesseract.js');
+      const res = await mod.recognize(file, 'eng');
+      const text = res?.data?.text?.replace(/\s+/g, ' ').trim();
+      if (text && text.length >= 2) return text;
+    } catch {
+      // fallback لاسم الملف لو المكتبة غير مثبتة أو بدون إنترنت
+    }
+    return file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ').trim();
+  };
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
     setUploadedFileName(file.name);
-    const cleaned = file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ');
-    setQuery(cleaned);
     setMode('image');
-    notify(`تم استخراج نص مبدئي من الصورة: ${cleaned}`);
+    setOcrLoading(true);
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setUploadedPreview(reader.result);
+    };
+    reader.readAsDataURL(file);
+
+    const detected = await runBrowserOcr(file);
+    setQuery(detected);
+    setOcrLoading(false);
+    notify(`OCR: ${detected}`);
+  };
+
+  const handleHoldingPhoto = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setNewPreview(reader.result);
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleAddHolding = (e: React.FormEvent) => {
@@ -219,7 +355,8 @@ export default function BalataFinderApp() {
       boxes: Math.max(1, Number(newBoxes) || 1),
       status: 'holding',
       sellerAlias: 'Your Holding Vault',
-      ocrDetected: `${newCompany.trim().toUpperCase()} ${newDims}`,
+      ocrDetected: `${newCompany.trim().toUpperCase()} ${newDims} ${newStoreCode} ${newFactoryCode}`,
+      imagePreview: newPreview,
       breakdown: { visualScore: 100, ocrScore: 100, codeScore: 100, specScore: 100 },
     };
 
@@ -227,6 +364,7 @@ export default function BalataFinderApp() {
     setNewCompany('');
     setNewStoreCode('');
     setNewFactoryCode('');
+    setNewPreview(undefined);
     setTab('holding');
     notify('تم حفظ الكراتين في Holding Vault.');
   };
@@ -240,6 +378,44 @@ export default function BalataFinderApp() {
       )
     );
     notify('تم تحديث حالة الصنف.');
+  };
+
+  const handleResetDemo = () => {
+    setItems(INITIAL_TILES);
+    setQuery('');
+    setSourceFilter('');
+    setCategoryFilter('all');
+    setUploadedFileName(null);
+    setUploadedPreview(null);
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // تجاهل
+    }
+    notify('تمت إعادة ضبط البيانات التجريبية.');
+  };
+
+  const handleLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = email.trim() || t.signedIn;
+    setAuthedUser(label);
+    try {
+      window.localStorage.setItem(AUTH_KEY, label);
+    } catch {
+      // تجاهل
+    }
+    notify('تم تسجيل الدخول بنجاح.');
+  };
+
+  const handleLogout = () => {
+    setAuthedUser(null);
+    setEmail('');
+    try {
+      window.localStorage.removeItem(AUTH_KEY);
+    } catch {
+      // تجاهل
+    }
+    notify('تم تسجيل الخروج.');
   };
 
   return (
@@ -256,12 +432,19 @@ export default function BalataFinderApp() {
             <h1 className="text-2xl font-bold tracking-tight">{t.brand}</h1>
             <p className="text-sm text-slate-400">{t.sub}</p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {authedUser && (
               <span className="text-xs bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-3 py-1 rounded-full">
                 {authedUser}
               </span>
             )}
+            <button
+              type="button"
+              onClick={handleResetDemo}
+              className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-800 text-xs text-slate-300"
+            >
+              {t.resetDemo}
+            </button>
             <button
               type="button"
               onClick={() => setLang(lang === 'ar' ? 'en' : 'ar')}
@@ -308,10 +491,20 @@ export default function BalataFinderApp() {
               </div>
 
               <label className="cursor-pointer text-xs bg-slate-800 hover:bg-slate-700 px-3 py-2 rounded-lg">
-                {uploadedFileName ? `OCR: ${uploadedFileName}` : t.uploadLabel}
+                {ocrLoading ? t.ocrBusy : uploadedFileName ? `OCR: ${uploadedFileName}` : t.uploadLabel}
                 <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
               </label>
             </div>
+
+            {uploadedPreview && (
+              <div className="flex items-center gap-3 bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <img src={uploadedPreview} alt="Preview" className="w-16 h-16 object-cover rounded-lg" />
+                <div className="text-xs text-slate-300 space-y-1">
+                  <div className="font-semibold">{uploadedFileName}</div>
+                  <div className="text-slate-400">{query || '—'}</div>
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <input
@@ -352,6 +545,9 @@ export default function BalataFinderApp() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {filteredMatches.map((item) => (
                   <div key={item.id} className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
+                    {item.imagePreview && (
+                      <img src={item.imagePreview} alt={item.company} className="w-full h-36 object-cover rounded-lg" />
+                    )}
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-base">{item.company}</span>
                       <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 font-semibold">
@@ -434,6 +630,10 @@ export default function BalataFinderApp() {
                   className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
                 />
               </div>
+              <label className="block cursor-pointer text-xs bg-slate-800 hover:bg-slate-700 px-3 py-2 rounded-lg text-center">
+                {newPreview ? 'تم إرفاق صورة الكرتونة' : 'إرفاق صورة الكرتونة (اختياري)'}
+                <input type="file" accept="image/*" onChange={handleHoldingPhoto} className="hidden" />
+              </label>
               <button type="submit" className="w-full py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-sm">
                 حفظ في Holding
               </button>
@@ -445,12 +645,17 @@ export default function BalataFinderApp() {
                   key={it.id}
                   className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/70 border border-slate-800 rounded-xl p-4"
                 >
-                  <div>
-                    <div className="font-semibold">
-                      {it.company} — {it.dimensions} ({it.boxes} كرتونة)
-                    </div>
-                    <div className="text-xs text-slate-400">
-                      معرض: {it.storeCode} | مصنع: {it.factoryCode} | الحالة: {it.status} | تطابق: {it.matchScore}%
+                  <div className="flex items-center gap-3">
+                    {it.imagePreview && (
+                      <img src={it.imagePreview} alt={it.company} className="w-12 h-12 object-cover rounded-lg" />
+                    )}
+                    <div>
+                      <div className="font-semibold">
+                        {it.company} — {it.dimensions} ({it.boxes} كرتونة)
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        معرض: {it.storeCode} | مصنع: {it.factoryCode} | الحالة: {it.status} | تطابق: {it.matchScore}%
+                      </div>
                     </div>
                   </div>
                   <button
@@ -492,26 +697,34 @@ export default function BalataFinderApp() {
         )}
 
         {tab === 'login' && (
-          <section className="max-w-md bg-slate-900/70 border border-slate-800 rounded-2xl p-6 space-y-4">
+          <form onSubmit={handleLogin} className="max-w-md bg-slate-900/70 border border-slate-800 rounded-2xl p-6 space-y-4">
             <h2 className="text-lg font-bold">{t.login}</h2>
             <input
               type="email"
+              required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="merchant@example.com"
               className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm"
             />
-            <button
-              type="button"
-              onClick={() => {
-                setAuthedUser(email || t.signedIn);
-                notify('تم تسجيل الدخول بنجاح.');
-              }}
-              className="w-full py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-sm"
-            >
-              تسجيل الدخول
-            </button>
-          </section>
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                className="flex-1 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-sm"
+              >
+                تسجيل الدخول
+              </button>
+              {authedUser && (
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="px-4 py-2.5 rounded-xl bg-slate-800 text-slate-200 text-sm"
+                >
+                  {t.logout}
+                </button>
+              )}
+            </div>
+          </form>
         )}
       </div>
     </div>
